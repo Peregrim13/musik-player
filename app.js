@@ -311,14 +311,39 @@ function img(t, big) {
 }
 function dropUrls(id) { for (const k of ['c:' + id, 't:' + id]) if (urls.has(k)) { URL.revokeObjectURL(urls.get(k)); urls.delete(k); } }
 
+/* ---------- Playlists ---------- */
+// Eine Playlist speichert nur Verweise (IDs) auf Titel, die Musik liegt nicht doppelt im Speicher
+let lists = [];
+function loadLists() {
+  try { lists = JSON.parse(localStorage.getItem('mp-lists') || '[]').filter(l => l && l.id && typeof l.name === 'string' && Array.isArray(l.ids)); } catch (e) { lists = []; }
+}
+const saveLists = () => { try { localStorage.setItem('mp-lists', JSON.stringify(lists)); } catch (e) { toast('Playlists konnten nicht gespeichert werden'); } };
+const plById = id => lists.find(l => l.id === id);
+const plTracks = l => l.ids.map(id => byId.get(id)).filter(Boolean);
+function newList(name) {
+  const l = { id: 'pl' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), name, ids: [] };
+  lists.push(l); lists.sort((a, b) => coll.compare(a.name, b.name)); saveLists();
+  return l;
+}
+function addToList(l, ids) {
+  const neu = [...new Set(ids)].filter(id => !l.ids.includes(id));
+  l.ids.push(...neu); saveLists();
+  toast(neu.length ? `${neu.length} Titel zu „${l.name}“ hinzugefügt` : `Schon in „${l.name}“`);
+}
+function plThumb(l) {
+  const ts = plTracks(l), mit = [...new Map(ts.filter(t => t.thumb || t.cover).map(t => [t.album, t])).values()];
+  if (mit.length >= 4) return `<span class="th mosaic">${mit.slice(0, 4).map(t => `<img loading="lazy" src="${img(t)}" alt="">`).join('')}</span>`;
+  return `<img class="th" loading="lazy" src="${ts[0] ? img(ts[0]) : ph(l.name)}" alt="">`;
+}
+
 /* ---------- Bibliothek ---------- */
 const cur = () => byId.get(st.queue[st.idx]);
-function songsHTML(list, withNo) {
+function songsHTML(list, withNo, drag, leer) {
   shown = list.map(t => t.id);
-  if (!list.length) return `<p class="note">${tab === 'favs' && !sub ? 'Noch keine Favoriten. Tippe im Player auf das Herz.' : 'Nichts gefunden.'}</p>`;
+  if (!list.length) return `<p class="note">${leer || (tab === 'favs' && !sub ? 'Noch keine Favoriten. Tippe im Player auf das Herz.' : 'Nichts gefunden.')}</p>`;
   const tot = list.reduce((s, t) => s + (t.duration || 0), 0);
   return `<div class="playall"><button class="pa" data-pa="all"><span class="c"><svg><use href="#i-play"/></svg></span>Alle abspielen <small>${list.length} Titel · ${fmt(tot)}</small></button><button class="ico" data-pa="shuffle" aria-label="Zufallswiedergabe"><svg><use href="#i-shuffle"/></svg></button></div>` +
-    list.map((t, i) => `<div class="row" role="button" tabindex="0" data-i="${i}"><img class="th" loading="lazy" src="${img(t)}" alt=""><span class="tx"><b>${withNo && t.track ? t.track + '. ' : ''}${esc(t.title)}</b><small>${esc(t.artist)} · ${esc(t.album)}</small></span>${t.fav ? '<svg class="fav"><use href="#i-heartf"/></svg>' : ''}<svg class="eq"><use href="#i-bars"/></svg><button class="ico" data-more="${i}" aria-label="Optionen"><svg><use href="#i-more"/></svg></button></div>`).join('');
+    list.map((t, i) => `<div class="row" role="button" tabindex="0" data-i="${i}"><img class="th" loading="lazy" src="${img(t)}" alt=""><span class="tx"><b>${withNo && t.track ? t.track + '. ' : ''}${esc(t.title)}</b><small>${esc(t.artist)} · ${esc(t.album)}</small></span>${t.fav ? '<svg class="fav"><use href="#i-heartf"/></svg>' : ''}<svg class="eq"><use href="#i-bars"/></svg><button class="ico" data-more="${i}" aria-label="Optionen"><svg><use href="#i-more"/></svg></button>${drag ? '<span class="drag" aria-label="Zum Sortieren ziehen"><svg><use href="#i-drag"/></svg></span>' : ''}</div>`).join('');
 }
 function group(list, key) {
   const m = new Map();
@@ -333,6 +358,14 @@ function render() {
   $('sub').hidden = !sub;
   let h = '';
   if (!tracks.length) { shown = []; h = ''; }
+  else if (sub?.type === 'pl') {
+    const l = plById(sub.key);
+    if (!l) { sub = null; return render(); }
+    const list = plTracks(l), tot = list.reduce((s, t) => s + (t.duration || 0), 0);
+    $('subTitle').textContent = l.name;
+    $('subInfo').textContent = `Playlist · ${list.length} Titel${list.length ? ' · ' + fmt(tot) : ''}`;
+    h = songsHTML(list, false, list.length > 1, 'Die Playlist ist noch leer.') + `<button class="addrow" data-pladd><svg><use href="#i-plus"/></svg>Titel hinzufügen</button>`;
+  }
   else if (sub) {
     const list = tracks.filter(t => t[sub.type] === sub.key);
     if (sub.type === 'album') list.sort((a, b) => (a.track || 999) - (b.track || 999) || coll.compare(a.title, b.title));
@@ -340,6 +373,11 @@ function render() {
     $('subInfo').textContent = sub.type === 'album' ? `Album · ${list[0]?.artist || ''}` : `Interpret · ${list.length} Titel`;
     h = songsHTML(list, sub.type === 'album');
   } else if (tab === 'songs') h = songsHTML(tracks.filter(hit));
+  else if (tab === 'lists') {
+    shown = [];
+    h = (q ? '' : `<div class="row newpl" role="button" tabindex="0" data-newpl><span class="th"><svg><use href="#i-plus"/></svg></span><span class="tx"><b>Neue Playlist</b><small>z. B. Autofahrt, Wandern, Kinderlieder</small></span></div>`) +
+      (lists.filter(l => !q || l.name.toLowerCase().includes(q)).map(l => { const n = plTracks(l); return `<div class="row" role="button" tabindex="0" data-pl="${esc(l.id)}">${plThumb(l)}<span class="tx"><b>${esc(l.name)}</b><small>${n.length} Titel${n.length ? ' · ' + fmt(n.reduce((s, t) => s + (t.duration || 0), 0)) : ''}</small></span></div>`; }).join('') || (q ? '<p class="note">Nichts gefunden.</p>' : ''));
+  }
   else if (tab === 'favs') h = songsHTML(tracks.filter(t => t.fav && hit(t)));
   else if (tab === 'artists') {
     groups = group(tracks, 'artist').filter(g => !q || g.name.toLowerCase().includes(q));
@@ -548,9 +586,11 @@ function infoSheet(t) {
 }
 function trackSheet(t, fromPlayer) {
   let confirmDel = false;
+  const inPl = !fromPlayer && sub?.type === 'pl' ? plById(sub.key) : null;
   openSheet(`<div class="sh"><h3>${esc(t.title)}<br><small>${esc(t.artist)}</small></h3></div>
     ${fromPlayer ? opt('timer', 'i-timer', 'Sleep-Timer') : opt('next', 'i-play', 'Als Nächstes abspielen') + opt('queue', 'i-queue', 'Zur Warteschlange hinzufügen')}
     ${opt('fav', t.fav ? 'i-heartf' : 'i-heart', t.fav ? 'Aus Favoriten entfernen' : 'Zu Favoriten')}
+    ${opt('pl', 'i-list', 'Zur Playlist hinzufügen')}${inPl ? opt('plrm', 'i-x', `Aus „${esc(inPl.name)}“ entfernen`) : ''}
     ${opt('artist', 'i-note', 'Zum Interpreten')}${opt('album', 'i-note', 'Zum Album')}
     ${opt('info', 'i-info', 'Titelinfo')}${opt('del', 'i-x', 'Aus der App entfernen', 'danger')}`, async (a, b) => {
     if (a === 'next' || a === 'queue') {
@@ -562,6 +602,8 @@ function trackSheet(t, fromPlayer) {
       save(true); updNow();
       toast(a === 'next' ? 'Wird als Nächstes gespielt' : 'Zur Warteschlange hinzugefügt');
     } else if (a === 'fav') toggleFav(t);
+    else if (a === 'pl') return pickListSheet([t.id]);
+    else if (a === 'plrm') { inPl.ids = inPl.ids.filter(x => x !== t.id); saveLists(); render(); toast('Aus der Playlist entfernt'); }
     else if (a === 'artist' || a === 'album') { closePlayer(); openGroup(a, t[a]); }
     else if (a === 'info') return infoSheet(t);
     else if (a === 'timer') return timerSheet();
@@ -577,6 +619,7 @@ async function removeTrack(id) {
   try { await dbDel(id); } catch (e) {}
   dropUrls(id);
   tracks = tracks.filter(t => t.id !== id); byId.delete(id);
+  if (lists.some(l => l.ids.includes(id))) { lists.forEach(l => { l.ids = l.ids.filter(x => x !== id); }); saveLists(); }
   const before = st.queue.slice(0, st.idx).filter(x => x === id).length;
   st.queue = st.queue.filter(x => x !== id); st.orig = st.orig.filter(x => x !== id);
   st.idx -= before;
@@ -598,6 +641,101 @@ function queueSheet() {
   openSheet(draw(), fn);
   $('sheetBody').querySelector('.qrow.cur')?.scrollIntoView({ block: 'center' });
 }
+function nameSheet(title, val, cb) {
+  openSheet(`<div class="sh"><h3>${title}</h3></div><div class="nameq"><input id="plName" type="text" maxlength="60" placeholder="Name der Playlist" value="${esc(val || '')}" enterkeyhint="done"><button class="pill" data-a="ok">Speichern</button></div>`, a => {
+    if (a !== 'ok') return;
+    const n = $('plName').value.trim();
+    if (!n) return $('plName').focus();
+    closeSheet(); cb(n);
+  });
+  const i = $('plName');
+  i.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); $('sheetBody').querySelector('[data-a=ok]').click(); } };
+  setTimeout(() => { i.focus(); i.select(); }, 80);
+}
+function pickListSheet(ids) {
+  openSheet(`<div class="sh"><h3>Zur Playlist hinzufügen${ids.length > 1 ? ` <small>· ${ids.length} Titel</small>` : ''}</h3></div>
+    ${opt('new', 'i-plus', 'Neue Playlist')}${lists.map((l, i) => opt('l' + i, 'i-list', `${esc(l.name)}<small class="cnt">${plTracks(l).length}</small>`)).join('')}`, a => {
+    if (a === 'new') return nameSheet('Neue Playlist', '', n => { addToList(newList(n), ids); render(); });
+    addToList(lists[+a.slice(1)], ids); closeSheet(); render();
+  });
+}
+function pickTracksSheet(l) {
+  const sel = new Set();
+  let q = '';
+  const avail = () => tracks.filter(t => !l.ids.includes(t.id) && (!q || `${t.title} ${t.artist} ${t.album}`.toLowerCase().includes(q)));
+  const rows = () => { const a = avail(); return a.length ? a.map(t => `<button class="pick ${sel.has(t.id) ? 'on' : ''}" data-a="t:${esc(t.id)}"><img loading="lazy" src="${img(t)}" alt=""><span><b>${esc(t.title)}</b><small>${esc(t.artist)}</small></span><i><svg><use href="#i-check"/></svg></i></button>`).join('') : `<p class="note">${q ? 'Nichts gefunden.' : 'Alle Titel sind schon in der Playlist.'}</p>`; };
+  const bar = () => { const b = $('pickGo'); b.disabled = !sel.size; b.textContent = sel.size ? `${sel.size} Titel hinzufügen` : 'Titel auswählen'; };
+  openSheet(`<div class="sh"><h3>Titel hinzufügen <small>· ${esc(l.name)}</small></h3></div>
+    <div class="pickq"><input id="pickQ" type="search" placeholder="Suchen" autocomplete="off"></div>
+    <div id="pickList">${rows()}</div>
+    <div class="pickbar"><button class="pill" id="pickGo" data-a="go" disabled>Titel auswählen</button></div>`, (a, b) => {
+    if (a === 'go') { const ids = tracks.filter(t => sel.has(t.id)).map(t => t.id); if (!ids.length) return; addToList(l, ids); closeSheet(); render(); return; }
+    const id = a.slice(2);
+    sel.has(id) ? sel.delete(id) : sel.add(id);
+    b.classList.toggle('on', sel.has(id)); bar();
+  });
+  $('pickQ').oninput = e => { q = e.target.value.trim().toLowerCase(); $('pickList').innerHTML = rows(); };
+}
+function subSheet() {
+  if (sub?.type === 'pl') {
+    const l = plById(sub.key); if (!l) return;
+    let conf = false;
+    openSheet(`<div class="sh"><h3>${esc(l.name)}<br><small>Playlist · ${plTracks(l).length} Titel</small></h3></div>
+      ${opt('add', 'i-plus', 'Titel hinzufügen')}${opt('ren', 'i-edit', 'Umbenennen')}${opt('del', 'i-x', 'Playlist löschen', 'danger')}
+      <p class="note">Beim Löschen der Playlist bleiben die Titel in der App.</p>`, (a, b) => {
+      if (a === 'add') return pickTracksSheet(l);
+      if (a === 'ren') return nameSheet('Playlist umbenennen', l.name, n => { l.name = n; lists.sort((x, y) => coll.compare(x.name, y.name)); saveLists(); render(); });
+      if (a === 'del') {
+        if (!conf) { conf = true; b.lastChild.textContent = 'Wirklich löschen? Nochmal tippen'; return; }
+        lists = lists.filter(x => x !== l); saveLists(); sub = null; render(); toast('Playlist gelöscht');
+      }
+      closeSheet();
+    });
+  } else if (sub) {
+    openSheet(`<div class="sh"><h3>${esc(sub.key)}<br><small>${shown.length} Titel</small></h3></div>${opt('pl', 'i-list', 'Alle zur Playlist hinzufügen')}${opt('queue', 'i-queue', 'Alle zur Warteschlange hinzufügen')}`, a => {
+      if (a === 'pl') return pickListSheet(shown.slice());
+      if (!cur()) { playList(shown, 0); closeSheet(); return; }
+      st.queue.push(...shown); st.orig.push(...shown); save(true); updNow(); toast(`${shown.length} Titel zur Warteschlange hinzugefügt`); closeSheet();
+    });
+  }
+}
+
+/* Sortieren per Ziehen (Griff rechts in der Zeile) */
+function startDrag(e, handle) {
+  const l = sub?.type === 'pl' && plById(sub.key);
+  if (!l || (e.pointerType === 'mouse' && e.button !== 0)) return;
+  e.preventDefault();
+  const row = handle.closest('.row'), rows = [...$('list').querySelectorAll('.row[data-i]')];
+  const from = rows.indexOf(row), h = row.getBoundingClientRect().height, y0 = e.clientY, s0 = scrollY;
+  let to = from, lastY = e.clientY, raf = 0;
+  try { handle.setPointerCapture(e.pointerId); } catch (x) {}
+  $('list').classList.add('sorting'); row.classList.add('dragging');
+  navigator.vibrate?.(15);
+  const upd = () => {
+    const dy = lastY - y0 + (scrollY - s0);
+    row.style.transform = `translateY(${dy}px)`;
+    to = Math.max(0, Math.min(rows.length - 1, from + Math.round(dy / h)));
+    rows.forEach((r, i) => { if (r === row) return; const sh = from < to && i > from && i <= to ? -h : from > to && i < from && i >= to ? h : 0; r.style.transform = sh ? `translateY(${sh}px)` : ''; });
+  };
+  const rand = () => {   // am Rand automatisch scrollen
+    const oben = 130, unten = innerHeight - 170;
+    const v = lastY < oben ? -(oben - lastY) / 5 : lastY > unten ? (lastY - unten) / 5 : 0;
+    if (v) { scrollBy(0, Math.max(-24, Math.min(24, v))); upd(); }
+    raf = requestAnimationFrame(rand);
+  };
+  raf = requestAnimationFrame(rand);
+  const move = ev => { lastY = ev.clientY; upd(); };
+  const end = () => {
+    cancelAnimationFrame(raf);
+    handle.removeEventListener('pointermove', move); handle.removeEventListener('pointerup', end); handle.removeEventListener('pointercancel', end);
+    rows.forEach(r => { r.style.transform = ''; });
+    $('list').classList.remove('sorting'); row.classList.remove('dragging');
+    if (to !== from) { const ids = shown.slice(); ids.splice(to, 0, ids.splice(from, 1)[0]); l.ids = ids; saveLists(); }
+    render();
+  };
+  handle.addEventListener('pointermove', move); handle.addEventListener('pointerup', end); handle.addEventListener('pointercancel', end);
+}
+
 async function libSheet() {
   let est = '';
   try { const e = await navigator.storage.estimate(); est = `${(e.usage / 1048576).toFixed(0)} MB belegt von ca. ${(e.quota / 1073741824).toFixed(0)} GB verfügbar`; } catch (e) {}
@@ -614,6 +752,7 @@ async function libSheet() {
       try { await tx('readwrite', s => s.clear()); } catch (e) {}
       for (const u of urls.values()) URL.revokeObjectURL(u);
       urls.clear(); tracks = []; byId.clear(); st = { queue: [], orig: [], idx: -1, mode: st.mode }; sub = null;
+      lists.forEach(l => { l.ids = []; }); saveLists();   // Playlists bleiben als leere Listen erhalten
       save(true); updNow(); render(); toast('Bibliothek geleert');
     }
     closeSheet();
@@ -637,7 +776,13 @@ $('q').oninput = render;
 $('bLibMore').onclick = libSheet;
 $('tabs').onclick = e => { const b = e.target.closest('[data-tab]'); if (!b) return; tab = b.dataset.tab; document.querySelectorAll('#tabs button').forEach(x => x.classList.toggle('on', x === b)); render(); };
 $('bSubBack').onclick = () => { sub = null; render(); };
+$('bSubMore').onclick = subSheet;
+$('list').onpointerdown = e => { const d = e.target.closest('.drag'); if (d) startDrag(e, d); };
 $('list').onclick = e => {
+  if (e.target.closest('.drag')) return;
+  if (e.target.closest('[data-newpl]')) return nameSheet('Neue Playlist', '', n => { const l = newList(n); render(); openGroup('pl', l.id); pickTracksSheet(l); });
+  const pl = e.target.closest('[data-pl]'); if (pl) return openGroup('pl', pl.dataset.pl);
+  if (e.target.closest('[data-pladd]')) { const l = plById(sub?.key); return l && pickTracksSheet(l); }
   const m = e.target.closest('[data-more]'); if (m) return trackSheet(byId.get(shown[m.dataset.more]));
   const pa = e.target.closest('[data-pa]'); if (pa) return playList(shown, 0, pa.dataset.pa === 'shuffle');
   const g = e.target.closest('[data-g]'); if (g) return openGroup(tab === 'artists' ? 'artist' : 'album', groups[g.dataset.g].name);
@@ -710,7 +855,7 @@ if ('mediaSession' in navigator) {
     toast('Speichern nicht möglich: Titel bleiben nur bis zum Schließen');
   }
   for (const t of tracks) byId.set(t.id, t);
-  sortTracks(); updMode(); render(); restore(); updPlay(); updTime();
+  loadLists(); sortTracks(); updMode(); render(); restore(); updPlay(); updTime();
   if (location.hash === '#player' && !cur()) $('player').hidden = true;
   try { if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {}); } catch (e) {}
 })();
