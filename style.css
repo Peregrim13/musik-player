@@ -161,3 +161,10 @@ svg{width:24px;height:24px;flex:none}
 .row{content-visibility:auto;contain-intrinsic-size:auto 64px}
 .row .eq{display:none}.row.cur .eq{display:block}
 #player:not([hidden]) ~ #toast{bottom:auto;top:calc(var(--safe-t) + 64px)}
+.warnbox{margin:4px 22px 12px;padding:12px 14px;border-radius:14px;background:rgba(229,52,63,.12);border:1px solid rgba(229,52,63,.4);font-size:15px;line-height:1.45}
+.qrow .qt{display:block}
+.qrow small{display:block}
+.seg{display:flex;gap:8px;padding:2px 22px 12px}
+.seg button{flex:1;padding:10px 0;border-radius:14px;background:color-mix(in srgb,var(--acc) 14%,transparent);color:var(--ink);font-weight:600;min-height:44px}
+.seg button.on{background:var(--acc);color:#fff}
+.lbl{padding:8px 22px 6px;color:var(--mute);font-size:13px}

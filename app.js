@@ -122,6 +122,10 @@ async function readFLAC(file, start) {
   return t;
 }
 async function readMP4(file) {
+  const b = await mp4Moov(file);
+  return b ? mp4Tags(b) : null;
+}
+async function mp4Moov(file) {
   let o = 0;
   for (let k = 0; k < 64 && o < file.size; k++) {
     const h = new Uint8Array(await file.slice(o, o + 16).arrayBuffer());
@@ -131,8 +135,7 @@ async function readMP4(file) {
     if (size === 1) { size = Number(new DataView(h.buffer).getBigUint64(8)); hl = 16; } else if (size === 0) size = file.size - o;
     if (type === 'moov') {
       if (size > 64e6) return null;
-      const b = new Uint8Array(await file.slice(o + hl, o + size).arrayBuffer());
-      return mp4Tags(b);
+      return new Uint8Array(await file.slice(o + hl, o + size).arrayBuffer());
     }
     if (size < 8) break;
     o += size;
@@ -184,32 +187,78 @@ async function shrink(blob, max, q = 0.86) {
     return await new Promise(r => c.toBlob(r, 'image/jpeg', q)) || blob;
   } catch (e) { return null; }
 }
+// Liefert die Dauer; err = true, wenn Chrome die Datei gar nicht öffnen kann
 function probeDuration(file) {
   return new Promise(res => {
     const a = new Audio(), u = URL.createObjectURL(file);
-    const done = d => { clearTimeout(to); URL.revokeObjectURL(u); a.removeAttribute('src'); res(isFinite(d) ? d : 0); };
+    const done = (d, err = false) => { clearTimeout(to); URL.revokeObjectURL(u); a.removeAttribute('src'); res({ d: isFinite(d) ? d : 0, err }); };
     const to = setTimeout(() => done(0), 5000);
     a.preload = 'metadata';
     a.onloadedmetadata = () => done(a.duration);
-    a.onerror = () => done(0);
+    a.onerror = () => done(0, true);
     a.src = u;
+  });
+}
+// Formate, die Chrome nicht abspielen kann, schon beim Import erkennen
+const ASF_GUID = [0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11];
+async function mp4Codecs(file) {
+  const b = await mp4Moov(file);
+  if (!b) return [];
+  const out = [];
+  for (let i = 4; i + 20 <= b.length; i++) {
+    if (b[i] === 0x73 && b[i + 1] === 0x74 && b[i + 2] === 0x73 && b[i + 3] === 0x64) out.push(latin1(b.subarray(i + 16, i + 20)));   // 'stsd' → erster Eintrag
+  }
+  return out;
+}
+async function pruefeFormat(f) {
+  const ext = (f.name.split('.').pop() || '').toLowerCase();
+  const h = new Uint8Array(await f.slice(0, 16).arrayBuffer());
+  if (ext === 'wma' || ext === 'asf' || /ms-wma|ms-asf/i.test(f.type) || ASF_GUID.every((x, i) => h[i] === x)) return 'WMA (Windows Media) – spielt Chrome nicht ab';
+  if (latin1(h.subarray(4, 8)) === 'ftyp') {
+    const c = await mp4Codecs(f);
+    if (c.includes('alac')) return 'Apple Lossless (ALAC) – spielt Chrome nicht ab';
+    if (ext === 'm4p' || c.some(x => x === 'drms' || x === 'drmi' || x === 'enca')) return 'Kopiergeschützt (DRM) – lässt sich nicht abspielen';
+  }
+  return '';
+}
+const istVoll = e => !!e && (e.name === 'QuotaExceededError' || /quota|no space|disk.*full/i.test(e.message || ''));
+const mb = n => (n / 1048576).toLocaleString('de-DE', { maximumFractionDigits: n < 1048576 * 10 ? 1 : 0 }) + ' MB';
+// Kleine Ja/Nein-Abfrage als Sheet
+function frage(html, ja, nein = 'Abbrechen') {
+  return new Promise(res => {
+    openSheet(`${html}<div class="seg" style="padding-top:8px"><button data-a="nein">${nein}</button><button data-a="ja" class="on">${ja}</button></div>`, a => { closeSheet(); res(a === 'ja'); });
+    $('shade').onclick = () => { closeSheet(); res(false); $('shade').onclick = closeSheet; };
   });
 }
 
 /* ---------- Import ---------- */
 async function importFiles(files) {
-  files = [...files].filter(f => /^audio\//.test(f.type) || /\.(mp3|flac|m4a|aac|ogg|oga|opus|wav)$/i.test(f.name));
+  files = [...files].filter(f => /^audio\//.test(f.type) || /\.(mp3|flac|m4a|m4p|aac|ogg|oga|opus|wav|wma)$/i.test(f.name));
   if (!files.length) return toast('Keine Musikdateien gefunden');
   try { await navigator.storage?.persist?.(); } catch (e) {}
+  const fid = f => `${f.name}|${f.size}|${f.lastModified}`;
+
+  // Vorab: passt das überhaupt in den Speicher?
+  const neu = files.filter(f => !byId.has(fid(f))), bedarf = neu.reduce((n, f) => n + f.size, 0);
+  try {
+    const e = await navigator.storage.estimate(), frei = e.quota - e.usage;
+    if (bedarf > frei * 0.95 && !(await frage(`<div class="sh"><h3>Speicher wird knapp</h3></div><p class="note" style="text-align:left">Die ${neu.length} neuen Dateien brauchen ca. <b>${mb(bedarf)}</b>, im Speicher der App sind aber nur noch ca. <b>${mb(Math.max(0, frei))}</b> frei. Wahrscheinlich passt nur ein Teil hinein.<br><br>Mach auf dem Handy Platz oder entferne Titel aus der App. Du kannst es auch trotzdem versuchen, dann importiert der Player, so viel reinpasst.</p>`, 'Trotzdem versuchen'))) return;
+  } catch (e) {}
+
   $('importBox').hidden = false;
-  let added = 0, skipped = 0, failed = 0;
+  let added = 0, skipped = 0, voll = false;
+  const abgelehnt = [];
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
     $('importTxt').textContent = `Importiere ${i + 1} von ${files.length}: ${f.name}`;
     $('importBar').style.width = (i / files.length * 100) + '%';
-    const id = `${f.name}|${f.size}|${f.lastModified}`;
+    const id = fid(f);
     if (byId.has(id)) { skipped++; continue; }
     try {
+      const grund = await pruefeFormat(f);
+      if (grund) { abgelehnt.push({ name: f.name, grund }); continue; }
+      const probe = await probeDuration(f);
+      if (probe.err) { abgelehnt.push({ name: f.name, grund: 'Format oder Datei wird nicht unterstützt (evtl. beschädigt)' }); continue; }
       const tg = await readTags(f);
       let title = tg.title, artist = tg.artist;
       if (!title) {
@@ -220,21 +269,29 @@ async function importFiles(files) {
       const t = {
         id, title, artist: artist || 'Unbekannter Interpret', album: tg.album || 'Unbekanntes Album',
         track: parseInt(tg.track) || 0, fav: false, added: Date.now(),
-        duration: await probeDuration(f), file: f, name: f.name, size: f.size, type: f.type,
+        duration: probe.d, file: f, name: f.name, size: f.size, type: f.type,
         cover: tg.pic ? await shrink(tg.pic, 720) : null, thumb: tg.pic ? await shrink(tg.pic, 144, 0.8) : null,
       };
       // Datei als Blob kopieren, damit sie auch nach Neustart verfügbar bleibt
       await dbPut(t);
       tracks.push(t); byId.set(id, t); added++;
-    } catch (e) { console.warn(e); failed++; }
+    } catch (e) {
+      console.warn(e);
+      if (istVoll(e)) { voll = true; break; }        // weitere Dateien würden auch scheitern
+      abgelehnt.push({ name: f.name, grund: 'Konnte nicht gelesen werden' });
+    }
   }
   $('importBar').style.width = '100%';
   setTimeout(() => { $('importBox').hidden = true; }, 400);
   sortTracks(); render();
-  let msg = `${added} Titel hinzugefügt`;
-  if (skipped) msg += `, ${skipped} schon vorhanden`;
-  if (failed) msg += `, ${failed} fehlgeschlagen`;
-  toast(msg);
+  const rest = voll ? files.length - added - skipped - abgelehnt.length : 0;
+  if (!voll && !abgelehnt.length) return toast(`${added} Titel hinzugefügt${skipped ? `, ${skipped} schon vorhanden` : ''}`);
+  // Ausführliche Meldung
+  openSheet(`<div class="sh"><h3>Import ${voll ? 'abgebrochen' : 'fertig'} <small>· ${added} Titel hinzugefügt${skipped ? `, ${skipped} schon vorhanden` : ''}</small></h3></div>
+    ${voll ? `<div class="warnbox"><b>Speicher voll.</b> ${rest} Titel konnte${rest === 1 ? '' : 'n'} nicht mehr gespeichert werden. Mach auf dem Handy Platz oder entferne Titel aus der App (beim Titel ⋮ → „Aus der App entfernen“). Wähl die Dateien dann einfach noch einmal aus, schon vorhandene überspringt der Player.</div>` : ''}
+    ${abgelehnt.length ? `<p class="lbl">${abgelehnt.length} Datei${abgelehnt.length === 1 ? '' : 'en'} nicht importiert</p>${abgelehnt.map(x => `<div class="qrow"><div class="qt"><b>${esc(x.name)}</b><small>${esc(x.grund)}</small></div></div>`).join('')}
+    <p class="note">Tipp: Wandle solche Dateien am PC in MP3 oder FLAC um, z. B. mit VLC oder Audacity.</p>` : ''}
+    <div class="seg"><button data-a="ok" class="on">OK</button></div>`, () => closeSheet());
 }
 const sortTracks = () => tracks.sort((a, b) => coll.compare(a.title, b.title));
 
@@ -315,9 +372,11 @@ function playList(ids, i, shuffle) {
   load(true);
   updMode();
 }
+let wantPlay = false, fehlerFolge = 0;   // soll gerade Musik laufen? / wie viele Titel hintereinander kaputt?
 function load(autoplay, pos = 0) {
   const t = cur();
   if (!t) return;
+  wantPlay = !!autoplay;
   if (curUrl) URL.revokeObjectURL(curUrl);
   curUrl = URL.createObjectURL(t.file);
   A.src = curUrl;
@@ -328,9 +387,11 @@ function load(autoplay, pos = 0) {
 }
 function play() {
   if (!cur()) return;
-  A.play().catch(e => { if (e.name === 'NotAllowedError') toast('Zum Abspielen bitte noch einmal tippen'); else if (e.name !== 'AbortError') toast('Datei kann nicht abgespielt werden'); });
+  wantPlay = true;
+  A.play().catch(e => { if (e.name === 'NotAllowedError') toast('Zum Abspielen bitte noch einmal tippen'); /* Dateifehler übernimmt der error-Handler */ });
 }
-const toggle = () => A.paused ? play() : A.pause();
+const pause = () => { wantPlay = false; A.pause(); };
+const toggle = () => A.paused ? play() : pause();
 function next(auto) {
   if (!st.queue.length) return;
   if (auto && st.mode === 'one') { A.currentTime = 0; return play(); }
@@ -441,7 +502,7 @@ function tick() {
   if (timer.end) {
     const left = timer.end - Date.now();
     if (left <= 0) {
-      timer.end = 0; A.pause(); A.volume = 1;
+      timer.end = 0; pause(); A.volume = 1;
       toast('Sleep-Timer: Wiedergabe gestoppt');
     } else {
       if (left < 20000 && !A.paused) A.volume = Math.max(0, Math.min(1, left / 20000));
@@ -614,20 +675,29 @@ A.addEventListener('ended', () => {
   if (timer.eot) { timer.eot = false; tick(); A.currentTime = 0; toast('Sleep-Timer: Wiedergabe gestoppt'); return; }
   next(true);
 });
-A.addEventListener('error', () => { if (A.getAttribute('src')) toast('Diese Datei kann nicht abgespielt werden'); });
+A.addEventListener('playing', () => { fehlerFolge = 0; });
+A.addEventListener('error', () => {
+  if (!A.getAttribute('src')) return;
+  const t = cur(), name = t ? `„${t.title}“` : 'Dieser Titel';
+  if (!wantPlay || st.queue.length < 2) { wantPlay = false; return toast(`${name} kann nicht abgespielt werden`); }
+  if (timer.eot) { timer.eot = false; tick(); wantPlay = false; return toast(`${name} kann nicht abgespielt werden. Sleep-Timer: Wiedergabe gestoppt`); }
+  if (++fehlerFolge >= st.queue.length) { wantPlay = false; fehlerFolge = 0; return toast('Kein Titel in der Warteschlange lässt sich abspielen'); }
+  toast(`${name} kann nicht abgespielt werden, weiter mit dem nächsten`);
+  setTimeout(() => { if (!wantPlay) return; st.idx = (st.idx + 1) % st.queue.length; load(true); }, 900);
+});
 addEventListener('pagehide', () => save(true));
 document.addEventListener('visibilitychange', () => { if (document.hidden) save(true); });
 
 if ('mediaSession' in navigator) {
   const ms = navigator.mediaSession, set = (a, f) => { try { ms.setActionHandler(a, f); } catch (e) {} };
   set('play', play);
-  set('pause', () => A.pause());
+  set('pause', pause);
   set('previoustrack', prev);
   set('nexttrack', () => next(false));
   set('seekto', d => { A.currentTime = d.seekTime; posState(); });
   set('seekbackward', d => { A.currentTime = Math.max(0, A.currentTime - (d.seekOffset || 10)); posState(); });
   set('seekforward', d => { A.currentTime = Math.min(A.duration || 0, A.currentTime + (d.seekOffset || 10)); posState(); });
-  set('stop', () => A.pause());
+  set('stop', pause);
 }
 
 /* ---------- Start ---------- */
